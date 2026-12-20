@@ -1,13 +1,15 @@
-// PDF Insight Agent - Cloudflare Worker configuration
+// PDF Insight Agent — single-file Cloudflare Worker
 // Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "pdf-insight-agent",
-  "main": "src/index.js",
+  "main": "agent.js",
   "compatibility_date": "2025-03-01",
-  "compatibility_flags": ["nodejs_compat"],
   "ai": {
     "binding": "AI"
+  },
+  "vars": {
+    "AI_MODEL": "@cf/meta/llama-3.1-8b-instruct"
   },
   "observability": {
     "enabled": true
