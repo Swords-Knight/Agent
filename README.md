@@ -80,7 +80,25 @@ CLOUDFLARE_API_TOKEN=<token> CLOUDFLARE_ACCOUNT_ID=<account-id> npx wrangler dep
 
 **۲) با دکمه دیپلوی:** [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Swords-Knight/Agent)
 
-**۳) با GitHub Actions:** در تنظیمات ریپو دو secret بسازید (`CLOUDFLARE_API_TOKEN` و `CLOUDFLARE_ACCOUNT_ID`) و workflow آماده‌ی `.github/workflows/deploy.yml` را از تب Actions اجرا کنید.
+**۳) با GitHub Actions:** در تنظیمات ریپو (Settings → Secrets and variables → Actions) دو secret بسازید (`CLOUDFLARE_API_TOKEN` و `CLOUDFLARE_ACCOUNT_ID`) و یک workflow با این محتوا اجرا کنید:
+
+```yaml
+name: Deploy to Cloudflare Workers
+on: [push]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+```
 
 پس از دیپلوی، سرویس روی `https://pdf-insight-agent.<subdomain>.workers.dev` در دسترس است.
 
@@ -99,8 +117,7 @@ CLOUDFLARE_API_TOKEN=<token> CLOUDFLARE_ACCOUNT_ID=<account-id> \
 ├── wrangler.jsonc               # تنظیمات Worker (اتصال Workers AI)
 ├── src/index.js                 # منطق ایجنت (extract → plan → analyze → synthesize → self-check) + API + رابط وب
 ├── test/make_sample_pdf.py      # تولید سند نمونه برای تست
-├── test/test_agent_local.mjs    # تست end-to-end محلی (بدون نیاز به دیپلوی)
-└── .github/workflows/deploy.yml # دیپلوی آماده با GitHub Actions
+└── test/test_agent_local.mjs    # تست end-to-end محلی (بدون نیاز به دیپلوی)
 ```
 
 ## محدودیت‌ها
