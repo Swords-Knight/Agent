@@ -1,141 +1,155 @@
 # PDF Insight Agent
 
-ایجنتِ خودکار تحلیل اسناد PDF روی **Cloudflare Workers** — سند را می‌گیرد، **خلاصه**، **نکات کلیدی** و **موضوعات** را تحویل می‌دهد.
+A **single-file, zero-dependency** agent that takes a PDF, extracts its text, and returns a **summary + key points** as structured JSON — powered by the **Cloudflare API (Workers AI)**.
 
-این پروژه چت‌بات نیست؛ یک ایجنت متمرکز و بی‌حافظه (stateless) است: یک درخواست = یک گزارش کامل. همه مراحل تصمیم‌گیری و اجرای ایجنت در پاسخ، زیر کلید `agent_trace` گزارش می‌شود.
+It is an *agent*, not a chatbot: one request in, one structured answer out. There is no conversation loop and no UI state — you send a document, the agent runs its pipeline, and it responds with the analysis.
 
-## معماری ایجنت
+- Live demo: <https://pdf-insight-agent-b2n4.zai-ai.site>
+- The entire agent is one file: [`agent.js`](agent.js) (~40 KB, no npm dependencies)
 
-| مرحله | کار |
-| --- | --- |
-| ۱. EXTRACT | استخراج متن از PDF به‌صورت محلی با `unpdf` (بیلد سرورلسِ pdf.js) — بدون هیچ سرویس بیرونی |
-| ۲. PLAN | تصمیم‌گیری بر اساس حجم سند: سند کوتاه → تحلیل یک‌مرحله‌ای، سند بلند → بخش‌بندی و Map-Reduce |
-| ۳. ANALYZE | استخراج موازیِ نکات هر بخش با **Cloudflare Workers AI** (مدل‌های Llama / GPT-OSS) |
-| ۴. SYNTHESIZE | ادغام نکات بخش‌ها در یک گزارش نهایی (خلاصه + نکات کلیدی + موضوعات) |
-| ۵. SELF-CHECK | اعتبارسنجی خروجی و ترمیم خودکار اگر خلاصه یا نکات ناقص باشد |
+## How the agent works
 
-مدل‌ها به‌ترتیب تلاش می‌شوند و در صورت خطا، مدل بعدی جایگزین می‌شود:
-`@cf/meta/llama-3.3-70b-instruct-fp8-fast` ← `@cf/openai/gpt-oss-120b` ← `@cf/zai-org/glm-4.7-flash`
-
-## API
-
-### `POST /api/analyze`
-
-بدنه: `multipart/form-data`
-
-| فیلد | الزامی | توضیح |
-| --- | --- | --- |
-| `file` | بله | فایل PDF (حداکثر ۲۵ مگابایت، باید لایه متنی داشته باشد) |
-| `lang` | خیر | زبان گزارش: `fa` (پیش‌فرض) / `en` / `auto` (زبان خودِ سند) |
-
-نمونه:
-
-```bash
-curl -X POST https://pdf-insight-agent.<account>.workers.dev/api/analyze \
-  -F "file=@report.pdf" \
-  -F "lang=fa"
+```
+POST / (PDF bytes)
+   |
+   1. EXTRACT   zero-dependency PDF text extractor
+   |            objects -> streams -> FlateDecode / ASCII85 -> ToUnicode CMaps
+   |            -> Tj/TJ text operators -> RTL line reordering (Arabic/Persian)
+   |
+   2. PLAN      short document  -> single-pass analysis ("direct")
+   |            long document   -> chunked map-reduce ("map-reduce")
+   |
+   3. ANALYZE   Cloudflare Workers AI (llama-3.1-8b-instruct, with fallbacks)
+   |            strict-JSON prompts + self-correction retry + JSON salvage
+   |
+   4. VALIDATE  schema check, clamp/normalize, language detection
+   |
+   -> { ok, summary, key_points[], language, stats{...} }
 ```
 
-پاسخ:
+Extraction features: page-tree walk with resource inheritance, object streams (`/ObjStm`), compressed streams (`FlateDecode`, `ASCII85Decode`), `ToUnicode` CMaps (2-byte CID fonts), literal/hex strings, UTF-16BE, WinAnsi, kerning-aware `TJ` arrays, and visual-to-logical reordering of Arabic/Persian text (with digit-safe run handling).
+
+## Try the live demo
+
+```bash
+curl -X POST "https://pdf-insight-agent-b2n4.zai-ai.site/?lang=en" \
+  -H "Authorization: Bearer <AGENT_KEY>" \
+  -F "file=@document.pdf"
+```
+
+The web UI at the same URL lets you drag-and-drop a PDF and pick the answer language (auto / Persian / English).
+
+## Run it locally (Node >= 18)
+
+The same file runs as a plain Node server — no install step:
+
+```bash
+CF_ACCOUNT_ID=your_account_id \
+CF_API_TOKEN=your_api_token_with_workers_ai \
+AGENT_KEY=choose_a_key \
+node agent.js
+# -> PDF Insight Agent listening on http://localhost:8787
+
+curl -X POST "http://localhost:8787/?lang=fa" \
+  -H "Authorization: Bearer choose_a_key" \
+  -F "file=@document.pdf"
+```
+
+## Deploy on your Cloudflare account
+
+**Option A — wrangler (recommended):**
+
+```bash
+npm create cloudflare@latest -- pdf-insight-agent   # or clone this repo
+cd pdf-insight-agent
+npx wrangler secret put AGENT_KEY                  # pick any access key
+npx wrangler deploy                                 # uses wrangler.jsonc + AI binding
+```
+
+`wrangler.jsonc` already wires the `AI` binding (no API token inside the Worker).
+
+**Option B — Cloudflare API only (no wrangler):**
+
+```bash
+ACCOUNT_ID=your_account_id
+API_TOKEN=token_with_workers_scripts_edit
+
+curl -X PUT "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/workers/scripts/pdf-insight-agent" \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -F 'metadata={"main_module":"agent.js","compatibility_date":"2025-03-01","bindings":[{"type":"ai","name":"AI"},{"type":"plain_text","name":"AI_MODEL","text":"@cf/meta/llama-3.1-8b-instruct"}]};type=application/json' \
+  -F "agent.js=@agent.js;type=application/javascript+module"
+
+curl -X PUT "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/workers/scripts/pdf-insight-agent/secrets" \
+  -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"AGENT_KEY","text":"your_key","type":"secret_text"}'
+
+# then enable the workers.dev subdomain:
+curl -X PUT "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/workers/scripts/pdf-insight-agent/subdomain" \
+  -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"enabled":true}'
+```
+
+## API reference
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/` | Run the agent. Body: `multipart/form-data` with a `file` field, or raw bytes with `Content-Type: application/pdf`. |
+| `GET` | `/` | Agent info + usage (JSON). |
+| `OPTIONS` | `/` | CORS preflight. |
+
+Query parameters:
+
+| Param | Values | Default |
+|---|---|---|
+| `lang` | `auto` (document language), `fa`, `en`, `ar`, `de`, `fr`, `es`, `tr` | `auto` |
+| `max_points` | 3–15 | 10 |
+| `model` | any Workers AI chat model id | `@cf/meta/llama-3.1-8b-instruct` |
+
+Auth (if `AGENT_KEY` is set): `Authorization: Bearer <key>` header, `X-API-Key`, or `?key=`.
+
+Response:
 
 ```json
 {
   "ok": true,
-  "meta": {
-    "filename": "report.pdf", "pages": 3, "words": 1620,
-    "strategy": "map-reduce", "chunks": 2, "truncated": false,
-    "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-    "language": "fa", "elapsed_ms": 14320
-  },
-  "summary": "…",
-  "key_points": ["…", "…"],
-  "topics": ["…", "…"],
-  "agent_trace": [
-    { "step": "extract", "detail": "3 صفحات، 1620 کلمه استخراج شد", "ms": 240 },
-    { "step": "plan", "detail": "استراتژی: map-reduce با 2 بخش", "ms": 1 },
-    { "step": "analyze:1/2", "detail": "8 نکته از بخش 1", "ms": 6120 },
-    { "step": "synthesize", "detail": "ادغام 16 نکته بخش‌ها در گزارش نهایی", "ms": 7800 },
-    { "step": "self-check", "detail": "خروجی معتبر است", "ms": 0 }
-  ]
+  "summary": "2-4 sentence executive summary",
+  "key_points": ["specific fact 1", "..."],
+  "language": "en",
+  "stats": {
+    "pages": 3, "characters": 10040, "chunks": 2,
+    "plan": "map-reduce", "extraction_mode": "pages",
+    "model": "@cf/meta/llama-3.1-8b-instruct", "elapsed_ms": 3135
+  }
 }
 ```
 
-### بقیه مسیرها
+Errors are structured: `{"ok": false, "error": "..."}` with status 400 (bad input), 401 (bad key), 422 (no extractable text / encrypted), 502 (AI failure).
 
-- `GET /` → رابط وب (آپلود و مشاهده گزارش)
-- `GET /api/health` → بررسی سلامت سرویس
-- `GET /api/analyze` → راهنمای استفاده
+## Configuration
 
-کدهای خطا: `400` فایل ارسال نشده / `413` حجم زیاد / `415` فایل غیر PDF / `422` PDF بدون لایه متنی یا خراب / `502` خطای مدل AI / `401` کلید API نادرست (در صورت فعال‌بودن)
+| Env / binding | Required | Purpose |
+|---|---|---|
+| `AI` (Workers AI binding) | either this or the two below | preferred AI path on Cloudflare |
+| `CF_ACCOUNT_ID` + `CF_API_TOKEN` | fallback | Workers AI REST path (used by the local Node server) |
+| `AGENT_KEY` | optional | protects the endpoint |
+| `AI_MODEL` | optional | default `@cf/meta/llama-3.1-8b-instruct` |
 
-## دیپلوی
+## Tested
 
-سه راه برای آنلاین‌کردن:
+The agent was exercised end-to-end (locally and on the live deployment) with: a standard-font compressed PDF (ReportLab), a CID/TrueType-subset PDF with `ToUnicode` CMaps, a multi-page report, a hand-written PDF exercising `TJ` kerning arrays, a LibreOffice-generated PDF, and a Persian (RTL) PDF — including English and Persian answers via `?lang=`, and the chunked map-reduce path on a long document.
 
-**۱) با wrangler (پیشنهادی):** یک API Token با پرمیشن‌های `Workers Scripts: Edit` و `Account Settings: Read` بسازید و:
+## Limitations
 
-```bash
-CLOUDFLARE_API_TOKEN=<token> CLOUDFLARE_ACCOUNT_ID=<account-id> npx wrangler deploy
-```
+- No OCR: scanned/image-only PDFs return a 422 with a clear message.
+- Encrypted PDFs are rejected.
+- Text inside Form XObjects referenced via `Do` is not extracted.
+- PDF/AI extraction heuristics can lose formatting on very unusual layouts.
+- Workers AI free plan includes a daily neuron quota; llama-3.1-8b-instruct uses about 4 neurons per typical request.
 
-**۲) با دکمه دیپلوی:** [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Swords-Knight/Agent)
+## فارسی
 
-**۳) با GitHub Actions:** در تنظیمات ریپو (Settings → Secrets and variables → Actions) دو secret بسازید (`CLOUDFLARE_API_TOKEN` و `CLOUDFLARE_ACCOUNT_ID`) و یک workflow با این محتوا اجرا کنید:
+این پروژه یک **ایجنت** تک‌فایل و بدون هیچ وابستگی است: فایل PDF را می‌گیرد، متن را استخراج می‌کند و با «Cloudflare Workers AI» خلاصه‌ی متن و نکات کلیدی را به‌صورت JSON برمی‌گرداند. استخراج متن فارسی/عربی (با تصحیح ترتیب راست‌به‌چپ) پشتیبانی می‌شود و با پارامتر `?lang=fa` پاسخ فارسی می‌گیرید.
 
-```yaml
-name: Deploy to Cloudflare Workers
-on: [push]
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - run: npm ci
-      - run: npx wrangler deploy
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-```
+## License
 
-پس از دیپلوی، سرویس روی `https://pdf-insight-agent.<subdomain>.workers.dev` در دسترس است.
-
-## تست بدون دیپلوی
-
-می‌توانید کل خط تولید ایجنت را بدون دیپلوی و با همان کد Worker به‌صورت محلی تست کنید (اتصال به Workers AI از طریق REST):
-
-```bash
-CLOUDFLARE_API_TOKEN=<token> CLOUDFLARE_ACCOUNT_ID=<account-id> \
-  node test/test_agent_local.mjs test/sample.pdf fa
-```
-
-## ساختار پروژه
-
-```
-├── wrangler.jsonc               # تنظیمات Worker (اتصال Workers AI)
-├── src/index.js                 # منطق ایجنت (extract → plan → analyze → synthesize → self-check) + API + رابط وب
-├── test/make_sample_pdf.py      # تولید سند نمونه برای تست
-└── test/test_agent_local.mjs    # تست end-to-end محلی (بدون نیاز به دیپلوی)
-```
-
-## محدودیت‌ها
-
-- بیش از حدود ۹۶ هزار نویسه (حدود ۳۰ تا ۴۵ صفحه) پردازش نمی‌شود و سند کوتاه می‌شود (در پاسخ `truncated: true`).
-- PDFهای اسکن‌شدهٔ خالص (بدون لایه متنی) پشتیبانی نمی‌شوند.
-- روی پلن رایگان Cloudflare، اسناد خیلی بزرگ ممکن است به محدودیت CPU بخورد؛ برای اسناد حجیم پلن پولی توصیه می‌شود.
-
-## امنیت (اختیاری)
-
-به‌طور پیش‌فرض endpoint عمومی است. برای فعال‌کردن کلید اشتراکی:
-
-```bash
-npx wrangler secret put API_KEY
-```
-
-پس از آن همه درخواست‌ها باید هدر `Authorization: Bearer <API_KEY>` داشته باشند.
-
-## لایسنس
-
-[MIT](./LICENSE)
+MIT
