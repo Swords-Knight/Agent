@@ -1,0 +1,22 @@
+{
+  "name": "pdf-insight-agent",
+  "version": "1.0.0",
+  "description": "Autonomous PDF analysis agent on Cloudflare Workers - extracts summaries and key points using Workers AI",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail",
+    "sample": "python3 test/make_sample_pdf.py test/sample.pdf"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  },
+  "dependencies": {
+    "unpdf": "^3.1.0"
+  }
+}
