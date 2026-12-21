@@ -4,6 +4,16 @@
  * ایجنت سبک ابری: یک فایل PDF می‌گیرد، متن را استخراج می‌کند و با Workers AI
  * خلاصه‌ی متن + نکات کلیدی را به‌صورت JSON برمی‌گرداند. (chatbot نیست!)
  *
+ * v1.1.1 (bugfix release - fixes "it works in English only"):
+ *   - ?lang=auto (the default!) now REALLY answers in the document language:
+ *     the document language is detected from the extracted text BEFORE the AI
+ *     calls, so the model gets an explicit "write in X" instruction. Previously
+ *     auto sent no language instruction and llama answered in English even for
+ *     Persian/Arabic documents.
+ *   - detectLang now distinguishes Persian from Arabic script and reports both.
+ *   - web UI: ?key= / ?lang= URL prefill (stored in localStorage) + the key
+ *     field marks itself required when the server has AGENT_KEY configured.
+ *
  * v1.1.0 (consolidated into worker.js):
  *   - model catalog updated: llama-3.1/3.2 family was retired on Workers AI
  *     -> default @cf/meta/llama-3.3-70b-instruct-fp8-fast + new fallbacks
@@ -56,7 +66,9 @@ const worker = {
     try {
       return await handle(request, env);
     } catch (e) {
-      return sendJson({ ok: false, error: msg(e) }, 500);
+      // AgentError carries a meaningful HTTP status (422 no text, 502 AI failure,
+      // 413/420 limits) - do not flatten everything into a 500.
+      return sendJson({ ok: false, error: msg(e) }, e instanceof AgentError ? e.status : 500);
     }
   },
 };
@@ -70,7 +82,7 @@ async function handle(request, env) {
   if (request.method === 'GET') {
     const accept = request.headers.get('accept') || '';
     if (accept.includes('text/html')) return cors(new Response(HOME_HTML, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }));
-    return cors(sendJson(info(), 200));
+    return cors(sendJson(info(env), 200));
   }
   if (request.method !== 'POST') {
     return cors(sendJson({ ok: false, error: 'Method not allowed. POST a PDF file.' }, 405));
@@ -134,10 +146,19 @@ async function runAgent(bytes, opts, env) {
   let text = doc.text;
   if (text.length > CFG.MAX_TEXT_CHARS) text = text.slice(0, CFG.MAX_TEXT_CHARS);
 
+  // Resolve "auto" into a concrete language BEFORE the AI calls. Without an
+  // explicit instruction the model answers in English even for Persian docs.
+  let lang = opts.lang;
+  if (!lang || lang === 'auto') {
+    lang = detectLang(text.slice(0, 5000));
+    if (!lang || lang === 'unknown') lang = 'en';
+  }
+  const eff = { ...opts, lang };
+
   const chunks = text.length > CFG.CHUNK_CHARS ? chunkText(text, CFG.CHUNK_CHARS, CFG.CHUNK_OVERLAP) : [text];
   const r = chunks.length > 1
-    ? await analyzeMapReduce(chunks, opts, env)
-    : await analyzeDirect(text, opts, env);
+    ? await analyzeMapReduce(chunks, eff, env)
+    : await analyzeDirect(text, eff, env);
 
   const summary = String(r.parsed.summary || '').trim();
   const rawPoints = r.parsed.key_points || r.parsed.keyPoints || r.parsed.points || [];
@@ -1097,9 +1118,16 @@ function chunkText(t, size, overlap) {
 }
 
 function detectLang(t) {
-  const fa = (t.match(/[\u0600-\u06FF]/g) || []).length;
+  if (!t) return 'unknown';
+  const ar = (t.match(/[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/g) || []).length;
   const en = (t.match(/[A-Za-z]/g) || []).length;
-  return fa > en ? 'fa' : (en > 0 ? 'en' : 'unknown');
+  if (ar === 0 && en === 0) return 'unknown';
+  if (ar > en) {
+    // Persian-only letters: پ چ ژ گ ک ی — Arabic uses ك ي instead.
+    const fa = (t.match(/[\u067E\u0686\u0698\u06AF\u06A9\u06CC]/g) || []).length;
+    return fa > 0 ? 'fa' : 'ar';
+  }
+  return 'en';
 }
 
 function msg(e) { return (e && e.message) ? e.message : String(e); }
@@ -1160,7 +1188,7 @@ const HOME_HTML = [
   '<div class="drop" id="drop">Drop a PDF here, or click to choose a file<input type="file" id="file" accept="application/pdf,.pdf" hidden></div>',
   '<div class="row">',
   '<select id="lang"><option value="auto">Auto language</option><option value="fa">فارسی</option><option value="en">English</option><option value="ar">العربية</option><option value="de">Deutsch</option><option value="fr">Fran&ccedil;ais</option><option value="es">Espa&ntilde;ol</option><option value="tr">T&uuml;rk&ccedil;e</option></select>',
-  '<input type="password" id="key" placeholder="API key (optional)">',
+  '<input type="password" id="key" placeholder="API key">',
   '<button id="go" disabled>Analyze</button>',
   '</div>',
   '<div id="status"></div>',
@@ -1172,6 +1200,16 @@ const HOME_HTML = [
   '</div></div>',
   '</main>',
   '<script>',
+  '(function(){var q=new URLSearchParams(location.search);',
+  // ?key= / ?lang= prefill (stored in localStorage so the user only types it once)
+  'var keyI=document.getElementById("key"),langS=document.getElementById("lang");',
+  'try{if(q.get("key")){keyI.value=q.get("key");localStorage.setItem("pdf_agent_key",q.get("key"))}else if(localStorage.getItem("pdf_agent_key"))keyI.value=localStorage.getItem("pdf_agent_key");',
+  'if(q.get("lang")){langS.value=q.get("lang");localStorage.setItem("pdf_agent_lang",q.get("lang"))}else if(localStorage.getItem("pdf_agent_lang"))langS.value=localStorage.getItem("pdf_agent_lang");}catch(e){}',
+  'try{history.replaceState(null,"",location.pathname)}catch(e){}',
+  // mark the key as required when the server has AGENT_KEY configured
+  'fetch("/",{headers:{accept:"application/json"}}).then(function(r){return r.json()}).then(function(j){',
+  'if(j&&j.auth_required){keyI.placeholder="API key (required)";if(!keyI.value)keyI.style.borderColor="#ff8d8d";keyI.addEventListener("input",function(){keyI.style.borderColor=keyI.value?"":"#ff8d8d"})}}).catch(function(e){});',
+  '})();',
   'var drop=document.getElementById("drop"),file=document.getElementById("file"),go=document.getElementById("go"),status=document.getElementById("status"),result=document.getElementById("result");',
   'drop.addEventListener("click",function(){file.click()});',
   'file.addEventListener("change",function(){go.disabled=!file.files.length;drop.textContent=file.files.length?("Selected: "+file.files[0].name):"Drop a PDF here, or click to choose a file"});',
@@ -1205,22 +1243,24 @@ const HOME_HTML = [
   '</script></body></html>',
 ].join('\n');
 
-function info() {
+function info(env) {
   return {
     ok: true,
     agent: 'pdf-insight-agent',
-    version: '1.1.0',
+    version: '1.1.1',
     description: 'POST a PDF, get back a text summary and key points (Cloudflare Workers AI). Not a chatbot: one request in, one structured answer out.',
     usage: {
       method: 'POST /',
       body: 'multipart/form-data with a "file" field, or raw bytes with Content-Type: application/pdf',
       query: {
-        lang: 'fa | en | auto  (default: auto = answer in the document language)',
+        lang: 'fa | en | ar | de | fr | es | tr | auto  (default: auto = answer in the document language)',
         max_points: '3-15 (default 10)',
+        model: 'any @cf/... model (optional override)',
       },
       auth: 'Authorization: Bearer <AGENT_KEY>  (only if AGENT_KEY is configured)',
       example: 'curl -X POST "https://<worker-host>/?lang=fa" -H "Authorization: Bearer <key>" -F "file=@doc.pdf"',
     },
+    auth_required: !!(env && env.AGENT_KEY),
   };
 }
 
