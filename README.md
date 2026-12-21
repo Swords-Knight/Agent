@@ -4,8 +4,14 @@ A **single-file, zero-dependency** agent that takes a PDF, extracts its text, an
 
 It is an *agent*, not a chatbot: one request in, one structured answer out. There is no conversation loop and no UI state — you send a document, the agent runs its pipeline, and it responds with the analysis.
 
-- The entire agent is one file: [`worker.js`](worker.js) (~52 KB, no npm dependencies, no build step, no wrangler config)
-- Live demo: <https://pdf-insight-agent-6at2.zai-ai.site>
+- The entire agent is one file: [`worker.js`](worker.js) (~55 KB, no npm dependencies, no build step, no wrangler config)
+- Live demo: <https://pdf-insight-agent-6at2.zai-ai.site> (mirror: <https://pdf-insight-agent-b2n4.zai-ai.site>)
+
+**v1.1.1 — bugfix release (fixes "answers come back in English")**
+- `?lang=auto` (the default!) now *really* answers in the document language: the language is detected from the extracted text **before** the AI calls, so the model gets an explicit "write in X" instruction. Previously auto sent no language instruction and llama answered in English even for Persian/Arabic documents.
+- thrown agent errors now keep their real HTTP status (422 scanned/no-text, 502 AI failure) instead of collapsing into 500
+- `detectLang` distinguishes Persian vs Arabic script
+- web UI: `?key=…` / `?lang=…` URL prefill (remembered in localStorage) and the key field marks itself required when the server has `AGENT_KEY` configured
 
 **v1.1.0 — consolidated into a single `worker.js`:**
 - model catalog updated (the `llama-3.1/3.2` family was retired on Workers AI → default `@cf/meta/llama-3.3-70b-instruct-fp8-fast` + new fallbacks)
